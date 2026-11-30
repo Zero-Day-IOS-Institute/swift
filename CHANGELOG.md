@@ -5,6 +5,23 @@
 
 ## Swift (next)
 
+* [#94769]:
+
+  Unused values now always correctly evaluate their side-effects. Previously
+  the compiler could skip evaluating side-effects on an unused value if it
+  were mutable such as:
+
+  ```swift
+  var x: Int?
+  x!
+  ```
+
+  Previously `x!` would not have been evaluated here, now it crashes at runtime.
+  An equivalent `let` declaration was always evaluated. Explicitly discarding
+  with `_ = x!` was also always evaluated.
+
+## Swift 6.5
+
 * [SE-0564][]:
   A new form of `withContinuation` that accepts an `async` body and passes two halves of a
   continuation: the `Continuation` that resumes it, and a new
@@ -11447,4 +11464,5 @@ using the `.dynamicType` member to retrieve the type of an expression should mig
 [#71075]: <https://github.com/apple/swift/pull/71075>
 [#78389]: <https://github.com/swiftlang/swift/pull/78389>
 [#88082]: <https://github.com/swiftlang/swift/pull/88082>
+[#94769]: <https://github.com/swiftlang/swift/pull/94769>
 [swift-syntax]: https://github.com/apple/swift-syntax
