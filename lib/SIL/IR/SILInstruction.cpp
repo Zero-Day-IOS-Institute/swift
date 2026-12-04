@@ -424,15 +424,6 @@ OpenPackElementInst::tryGetElementArchetypeSubstitutionMap() const {
             return;
           }
 
-          // Treat single-element packs as non-homogeneous. A loop over one may
-          // initialize memory only because it runs exactly once, which other
-          // passes cannot see once the element type is concrete
-          // (rdar://190731025).
-          if (pack->getNumElements() == 1) {
-            homogeneousScalar = false;
-            return;
-          }
-
           // Check if the rest of the elements are equal to the first. We know
           // the first element is scalar, so this catches pack expansions as
           // well as mismatched scalar types.
@@ -1089,7 +1080,8 @@ namespace {
     }
 
     bool visitTypeValueInst(const TypeValueInst *RHS) {
-      return true;
+      auto *X = cast<TypeValueInst>(LHS);
+      return X->getParamType() == RHS->getParamType();
     }
   private:
     const SILInstruction *LHS;
@@ -1480,6 +1472,12 @@ namespace {
   };
 } // end anonymous namespace
 
+bool AwaitAsyncContinuationInst::isSplitContinuation() const {
+  auto *builtin = dyn_cast<BuiltinInst>(getOperand());
+  return builtin && builtin->getBuiltinKind() ==
+                        BuiltinValueKind::GetSplitContinuationAddr;
+}
+
 bool SILInstruction::isAllocatingStack() const {
   return getStackAllocation().has_value();
 }
@@ -1541,7 +1539,6 @@ SILInstruction::getStackAllocation() const {
       BUILTIN_CASE(TaskAddCancellationHandlerWithReason, TaskAddCancellationHandler)
       BUILTIN_CASE(TaskPushDeadline, TaskPushDeadline)
       BUILTIN_CASE(TaskCancellationScopePush, TaskCancellationScopePush)
-      BUILTIN_CASE(CreateSplitContinuation, CreateSplitContinuation)
 #undef BUILTIN_CASE
 
       default:
@@ -1656,7 +1653,6 @@ SILInstruction::getStackDeallocation() const {
                    BuiltinTaskAddCancellationHandler)
       BUILTIN_CASE(TaskPopDeadline, BuiltinTaskPushDeadline)
       BUILTIN_CASE(TaskCancellationScopePop, BuiltinTaskCancellationScopePush)
-      BUILTIN_CASE(DestroySplitContinuation, BuiltinCreateSplitContinuation)
 #undef BUILTIN_CASE
 
       default:

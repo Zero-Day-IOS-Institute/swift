@@ -742,7 +742,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -753,7 +753,7 @@ IRGenModule::IRGenModule(IRGenerator &irgen,
     ContinuationAsyncContextTy = createStructType(
         *this, "swift.continuation_context",
         {SwiftContextTy,       // AsyncContext header
-         SizeTy,               // flags
+         SizeTy,               // error type
          SizeTy,               // await synchronization
          ErrorPtrTy,           // error result pointer
          OpaquePtrTy,          // normal result address
@@ -2407,7 +2407,13 @@ bool IRGenModule::finalize() {
   }
 
   const char *ModuleHashVarName = "llvm.swift_module_hash";
+  // Don't emit the module hash on Wasm. It would end up in a data segment that
+  // the linker can't strip from the final binary, and incremental LLVM codegen
+  // can't read it back from a Wasm object file anyway.
+  // FIXME: Move modhash to a custom section and add support to wasm-ld to
+  // remove those sections so we don't leak modhashes into final .wasm binaries.
   if (IRGen.Opts.OutputKind == IRGenOutputKind::ObjectFile &&
+      TargetInfo.OutputObjectFormat != llvm::Triple::Wasm &&
       !Module.getGlobalVariable(ModuleHashVarName) &&
       !getSILModule().getOptions().StopOptimizationAfterSerialization) {
     // Create a global variable into which we will store the hash of the
@@ -2427,7 +2433,6 @@ bool IRGenModule::finalize() {
       ModuleHash->setSection("__LLVM,__swift_modhash");
       break;
     case llvm::Triple::ELF:
-    case llvm::Triple::Wasm:
       ModuleHash->setSection(".swift_modhash");
       break;
     case llvm::Triple::COFF:
