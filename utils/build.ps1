@@ -666,6 +666,20 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $VSInstallRoot = & $vswhere -nologo -latest -products "*" -all -prerelease -property installationPath
 $msbuild = "$VSInstallRoot\MSBuild\Current\Bin\$BuildArchName\MSBuild.exe"
 
+# TODO: Remove the 14.52 bound once the bootstrap toolchain has been updated to 6.5.
+# The MSVC 14.52 headers require Clang 22+, and Swift 6.4 ships with Clang 21.
+$VCHostArch = if ($BuildArchName -eq "ARM64") { "ARM64" } else { "X64" }
+$VCToolsVersion = & $vswhere -nologo -latest -products "*" -all -prerelease -include packages -format json |
+  ConvertFrom-Json |
+  ForEach-Object { $_.packages } |
+  Where-Object { $_.id -match "^Microsoft\.VC\.[\d.]+\.Tools\.Host$VCHostArch\.Target$VCHostArch\.base$" } |
+  ForEach-Object { [version]([version]$_.version).ToString(2) } |
+  Where-Object { $_ -lt [version]"14.52" } |
+  Sort-Object -Descending | Select-Object -First 1 | ForEach-Object { $_.ToString() }
+if (-not $VCToolsVersion) {
+  Write-Warning "No MSVC toolset older than 14.52 is installed; using the default toolset."
+}
+
 $NugetRoot = "$ArtifactCache\nuget"
 
 ## Select and prepare build tools, platforms, parameters, etc.
@@ -1766,6 +1780,9 @@ function Invoke-VsDevShell([Hashtable] $Platform) {
   } elseif ($WinSDKVersion) {
     $DevCmdArguments += " -winsdk=$WinSDKVersion"
   }
+  if ($VCToolsVersion) {
+    $DevCmdArguments += " -vcvars_ver=$VCToolsVersion"
+  }
 
   # This dll path is valid for VS2019 and VS2022, but it was under a vsdevcmd subfolder in VS2017
   Import-Module "$VSInstallRoot\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
@@ -2566,7 +2583,7 @@ function Build-CMakeProject {
         Add-LinkerFlagsDefine $Defines @("/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF")
         Add-SharedLinkerFlagsDefine $Defines @("/MANIFEST:NO")
         Add-KeyValueIfNew $Defines CMAKE_USER_MAKE_RULES_OVERRIDE `
-          "$SourceCache\swift\utils\windows-clang-overrides.cmake"
+          "$SourceCache\swift\utils\windows-build\windows-clang-overrides.cmake"
 
         if ($DebugInfo) {
           if ($UseASM -or $UseC -or $UseCXX) {
@@ -2681,7 +2698,7 @@ function Build-CMakeProject {
             Add-FlagsDefine $Defines CMAKE_EXE_LINKER_FLAGS ($AndroidLinkerFlags + @("-Xlinker", "--gc-sections"))
             Add-FlagsDefine $Defines CMAKE_MODULE_LINKER_FLAGS $AndroidLinkerFlags
             Add-KeyValueIfNew $Defines SWIFT_ANDROID_LD_PATH $ld
-            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\android-overrides.cmake"
+            Add-KeyValueIfNew $Defines CMAKE_PROJECT_INCLUDE "$SourceCache\swift\utils\windows-build\android-overrides.cmake"
           } else {
             # Clang Runtime explicitly sets linker flags for every target,
             # making the `add_link_options()` approach via
