@@ -347,6 +347,7 @@ MIGRATABLE_UPCOMING_FEATURE(MemberImportVisibility, 444, LanguageMode::future)
 MIGRATABLE_UPCOMING_FEATURE(InferIsolatedConformances, 470, LanguageMode::future)
 MIGRATABLE_UPCOMING_FEATURE(NonisolatedNonsendingByDefault, 461, LanguageMode::future)
 UPCOMING_FEATURE(ImmutableWeakCaptures, 481, LanguageMode::future)
+UPCOMING_FEATURE(ObjCAsyncBridgeImmediateTask, 0, LanguageMode::future)
 
 //===----------------------------------------------------------------------===//
 // MARK: - Optional features
@@ -756,6 +757,11 @@ EXPERIMENTAL_FEATURE(ModernImportedCArraysOnly, true)
 /// Enables the new move checker (LifetimeResolution) in SIL. Equivalent to
 /// passing `-enable-lifetime-resolution`.
 EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
+
+/// Allow pointers to C arrays (an InlineArray, or the homogeneous tuple it
+/// imports as in the legacy projection) in the signatures of `@objc` and `@c`
+/// declarations.
+EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
 
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE
