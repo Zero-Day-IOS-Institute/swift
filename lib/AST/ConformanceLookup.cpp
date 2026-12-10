@@ -191,7 +191,8 @@ ProtocolConformanceRef ProtocolConformanceRef::forMissingOrInvalid(
   if (canBeMissing(proto)) {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(
-          type, proto, BuiltinConformanceKind::Missing));
+          type, proto, BuiltinConformanceKind::Missing,
+          ArrayRef<Requirement>()));
   }
 
   return ProtocolConformanceRef::forInvalid();
@@ -284,7 +285,7 @@ using EitherFunctionType =
 static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
   FunctionTypeRepresentation representation;
 
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     if (silFnTy->isSendable())
       return true;
 
@@ -319,7 +320,7 @@ static bool isSendableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Copyable.
 static bool isCopyableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto fnTy = eitherFnTy.dyn_cast<const AnyFunctionType *>())
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
     return !fnTy->isNoncopyable();
 
   return !cast<const SILFunctionType *>(eitherFnTy)->isNoncopyable();
@@ -327,7 +328,7 @@ static bool isCopyableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Deinitable.
 static bool isDeinitableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto fnTy = eitherFnTy.dyn_cast<const AnyFunctionType *>())
+  if (auto fnTy = dyn_cast<const AnyFunctionType *>(eitherFnTy))
     return !fnTy->isNondeinitable();
 
   return !cast<const SILFunctionType *>(eitherFnTy)->isNondeinitable();
@@ -335,7 +336,7 @@ static bool isDeinitableFunctionType(EitherFunctionType eitherFnTy) {
 
 /// Whether the given function type conforms to Escapable.
 static bool isEscapableFunctionType(EitherFunctionType eitherFnTy) {
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     return !silFnTy->isNoEscape();
   }
 
@@ -353,7 +354,7 @@ static bool isBitwiseCopyableFunctionType(EitherFunctionType eitherFnTy) {
     return false;
 
   SILFunctionTypeRepresentation representation;
-  if (auto silFnTy = eitherFnTy.dyn_cast<const SILFunctionType *>()) {
+  if (auto silFnTy = dyn_cast<const SILFunctionType *>(eitherFnTy)) {
     representation = silFnTy->getRepresentation();
   } else {
     auto fnTy = cast<const AnyFunctionType *>(eitherFnTy);
@@ -390,7 +391,8 @@ static ProtocolConformanceRef getBuiltinFunctionTypeConformance(
   auto synthesizeConformance = [&]() -> ProtocolConformanceRef {
     return ProtocolConformanceRef(
         ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
+                                  BuiltinConformanceKind::Synthesized,
+                                  ArrayRef<Requirement>()));
   };
 
   if (auto kp = protocol->getKnownProtocolKind()) {
@@ -447,6 +449,8 @@ static bool metatypeWithInstanceTypeIsSendable(Type instanceType) {
   // If the instance type is a type parameter, it is not necessarily
   // SendableMetatype. There will need to be a SendableMetatype requirement,
   // but we do not have the generic environment to check that.
+  //
+  // FIXME: Form a conditional builtin conformance here.
   if (instanceType->isTypeParameter())
     return false;
 
@@ -492,7 +496,8 @@ static ProtocolConformanceRef getBuiltinMetaTypeTypeConformance(
     case KnownProtocolKind::SendableMetatype:
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
-                                    BuiltinConformanceKind::Synthesized));
+                                    BuiltinConformanceKind::Synthesized,
+                                    ArrayRef<Requirement>()));
     default:
       break;
     }
@@ -516,15 +521,13 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
       ASTContext &ctx = protocol->getASTContext();
 
       // FixedArray is Sendable, Copyable, or Escapable if its element type is.
-      // FIXME: If the type arguments contain type variables, this should set
-      // up a proper conditional conformance.
       if (auto bfa = dyn_cast<BuiltinFixedArrayType>(builtinType)) {
-        if (lookupConformance(bfa->getElementType(), protocol)) {
-          return ProtocolConformanceRef(
-            ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
-        }
-        break;
+        Requirement condReq(RequirementKind::Conformance, bfa->getElementType(),
+                            protocol->getDeclaredInterfaceType());
+        return ProtocolConformanceRef(
+          ctx.getBuiltinConformance(type, protocol,
+                                    BuiltinConformanceKind::Synthesized,
+                                    condReq));
       }
 
       if (auto bba = dyn_cast<BuiltinBorrowType>(builtinType)) {
@@ -532,7 +535,8 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         if (*kp == KnownProtocolKind::Copyable) {
           return ProtocolConformanceRef(
               ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+                                      BuiltinConformanceKind::Synthesized,
+                                      ArrayRef<Requirement>()));
         }
         // Borrow is never Escapable.
         if (*kp == KnownProtocolKind::Escapable) {
@@ -545,7 +549,8 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
         if (lookupConformance(bba->getReferentType(), protocol)) {
           return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      BuiltinConformanceKind::Synthesized));
+                                      BuiltinConformanceKind::Synthesized,
+                                      ArrayRef<Requirement>()));
         }
       }
     
@@ -553,14 +558,16 @@ getBuiltinBuiltinTypeConformance(Type type, const BuiltinType *builtinType,
       // Escapable.
       return ProtocolConformanceRef(
           ctx.getBuiltinConformance(type, protocol,
-                                  BuiltinConformanceKind::Synthesized));
+                                  BuiltinConformanceKind::Synthesized,
+                                  ArrayRef<Requirement>()));
     }
     // Some builtin types are BitwiseCopyable.
     case KnownProtocolKind::BitwiseCopyable: {
       if (builtinType->isBitwiseCopyable()) {
         ASTContext &ctx = protocol->getASTContext();
         return ProtocolConformanceRef(ctx.getBuiltinConformance(
-            type, protocol, BuiltinConformanceKind::Synthesized));
+            type, protocol, BuiltinConformanceKind::Synthesized,
+            ArrayRef<Requirement>()));
       }
       break;
     }
@@ -726,7 +733,8 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
   if (protocol->isSpecificProtocol(KnownProtocolKind::SendableMetatype)) {
     return ProtocolConformanceRef(
       ctx.getBuiltinConformance(type, protocol,
-                                BuiltinConformanceKind::Synthesized));
+                                BuiltinConformanceKind::Synthesized,
+                                ArrayRef<Requirement>()));
   }
 
   // Expand conformances added by extension macros.
@@ -880,9 +888,11 @@ LookupConformanceRequest::evaluate(Evaluator &evaluator,
       // conformances. Avoid building a substitution map and just return the
       // correct builtin conformance for the specialized type.
       if (auto *builtinConf = dyn_cast<BuiltinProtocolConformance>(conformance)) {
+        ASSERT(builtinConf->getConditionalRequirements().empty());
         return ProtocolConformanceRef(
             ctx.getBuiltinConformance(type, protocol,
-                                      builtinConf->getBuiltinConformanceKind()));
+                                      builtinConf->getBuiltinConformanceKind(),
+                                      ArrayRef<Requirement>()));
       }
 
       // Otherwise, we have a normal conformance, so we're going to build a

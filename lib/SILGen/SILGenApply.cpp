@@ -2356,29 +2356,6 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   return args;
 }
 
-/// Returns the source location in the outermost source file
-/// for the given source location.
-///
-/// If the given source loc is in a macro expansion buffer, this
-/// method walks up the macro expansion buffer tree to the outermost
-/// source file. Otherwise, the method returns the given loc.
-SourceLoc
-SILGenFunction::getLocInOutermostSourceFile(SourceLoc loc) {
-  auto &sourceManager = getSourceManager();
-  auto outermostLoc = loc;
-  auto bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-
-  // Walk up the macro expansion buffer tree to the outermost
-  // source file.
-  while (auto generated = sourceManager.getGeneratedSourceInfo(bufferID)) {
-    auto node = ASTNode::getFromOpaqueValue(generated->astNode);
-    outermostLoc = node.getStartLoc();
-    bufferID = sourceManager.findBufferContainingLoc(outermostLoc);
-  }
-
-  return outermostLoc;
-}
-
 static inline PreparedArguments
 buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
                         MagicIdentifierLiteralExpr *magicLiteral) {
@@ -2410,7 +2387,7 @@ buildBuiltinLiteralArgs(SILGenFunction &SGF, SGFContext C,
   case MagicIdentifierLiteralExpr::Column: {
     unsigned Value = 0;
     if (auto Loc = magicLiteral->getStartLoc()) {
-      Loc = SGF.getLocInOutermostSourceFile(Loc);
+      Loc = getLocInOutermostSourceFile(ctx.SourceMgr, Loc);
       if (Loc.isValid()) {
         Value = magicLiteral->getKind() == MagicIdentifierLiteralExpr::Line
                     ? ctx.SourceMgr.getPresumedLineAndColumnForLoc(Loc).first
@@ -6635,7 +6612,7 @@ RValue SILGenFunction::emitApply(
       break;
 
     case ActorIsolation::Erased:
-      executor = emitLoadErasedExecutor(loc, fn);
+      breadcrumb = emitHopToErasedIsolation(loc, fn);
       break;
 
     case ActorIsolation::Unspecified:
@@ -6647,7 +6624,8 @@ RValue SILGenFunction::emitApply(
       break;
     }
 
-    breadcrumb = emitHopToTargetExecutor(loc, executor);
+    if (executor)
+      breadcrumb = emitHopToTargetExecutor(loc, executor);
   } else if ((substFnType->isAsync() || calleeTypeInfo.foreign.async) &&
              ExpectedExecutor.isNecessary()) {
     assert(F.isAsync());
@@ -7452,7 +7430,7 @@ StringRef SILGenFunction::getMagicFunctionString() {
 
 StringRef SILGenFunction::getMagicFilePathString(SourceLoc loc) {
   assert(loc.isValid());
-  auto outermostLoc = getLocInOutermostSourceFile(loc);
+  auto outermostLoc = getLocInOutermostSourceFile(getSourceManager(), loc);
 
   return getSourceManager().getDisplayNameForLoc(outermostLoc);
 }

@@ -486,7 +486,7 @@ namespace {
 } // end anonymous namespace
 
 static ModuleDecl *getModule(ModuleOrSourceFile DC) {
-  if (auto M = DC.dyn_cast<ModuleDecl *>())
+  if (auto M = dyn_cast<ModuleDecl *>(DC))
     return M;
   return cast<SourceFile *>(DC)->getParentModule();
 }
@@ -2209,9 +2209,14 @@ Serializer::writeASTBlockEntity(ProtocolConformance *conformance) {
     auto typeID = addTypeRef(builtin->getType());
     auto protocolID = addDeclRef(builtin->getProtocol());
 
+    SmallVector<uint64_t, 16> rawData;
+    serializeGenericRequirements(builtin->getConditionalRequirements(),
+                                 rawData);
+
     BuiltinProtocolConformanceLayout::emitRecord(
         Out, ScratchRecord, abbrCode, typeID, protocolID,
-        static_cast<unsigned>(builtin->getBuiltinConformanceKind()));
+        static_cast<unsigned>(builtin->getBuiltinConformanceKind()),
+        rawData);
     break;
   }
 }
@@ -8012,7 +8017,7 @@ SerializerBase::SerializerBase(ArrayRef<unsigned char> signature,
     Out.Emit(byte, 8);
 
   this->M = getModule(DC);
-  this->SF = DC.dyn_cast<SourceFile *>();
+  this->SF = dyn_cast<SourceFile *>(DC);
 }
 
 void Serializer::writeToStream(

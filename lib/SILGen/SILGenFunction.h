@@ -585,7 +585,7 @@ public:
     State *getState() {
       ASSERT(!isa<VarDecl *>(stateOrAlias) &&
              "must get state from original AddressableBuffer");
-      return stateOrAlias.dyn_cast<State*>();
+      return dyn_cast_if_present<State *>(stateOrAlias);
     }
     
     ~AddressableBuffer();
@@ -980,7 +980,6 @@ public:
   std::string getMagicFileIDString(SourceLoc loc);
   StringRef getMagicFilePathString(SourceLoc loc);
   StringRef getMagicFunctionString();
-  SourceLoc getLocInOutermostSourceFile(SourceLoc loc);
 
   SILDebugLocation
   getSILDebugLocation(SILBuilder &B, SILLocation Loc,
@@ -1515,9 +1514,11 @@ public:
   ManagedValue emitGlobalActorIsolation(SILLocation loc,
                                         CanType globalActorType);
 
-  /// Emit a "hoppable" reference to an executor for the opaque isolation
-  /// stored in an @isolated(any) function value.
-  SILValue emitLoadErasedExecutor(SILLocation loc, ManagedValue fn);
+  /// Generate a hop to the opaque isolation stored in an @isolated(any)
+  /// function value. The borrow of the function ends after the hop, so the
+  /// caller can consume the function afterward.
+  ExecutorBreadcrumb emitHopToErasedIsolation(SILLocation loc,
+                                              ManagedValue fn);
 
   /// Load the opaque isolation value from an @isolated(any) function
   /// value.
