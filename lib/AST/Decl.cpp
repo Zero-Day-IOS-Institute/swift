@@ -28,6 +28,7 @@
 #include "swift/AST/PlatformKindUtils.h"
 #include "swift/AST/AvailabilityQuery.h"
 #include "swift/AST/CaptureInfo.h"
+#include "swift/AST/CArrayProjection.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/DeclExportabilityVisitor.h"
 #include "swift/AST/DiagnosticEngine.h"
@@ -2960,15 +2961,17 @@ std::optional<StringRef> Decl::getSection() const {
                            SectionForDeclRequest{this}, std::nullopt);
 }
 
-bool ValueDecl::hasNonUniqueDefinition() const {
+/// Determine whether code with the given code generation model, from the
+/// given module, has no unique definition, so that every module that uses it
+/// emits its own copy.
+static bool hasNonUniqueDefinition(CodeGenerationModel model,
+                                   const ModuleDecl *module) {
   // This only forces the issue in embedded Swift.
-  if (!getASTContext().LangOpts.hasFeature(Feature::Embedded))
+  auto &ctx = module->getASTContext();
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded))
     return false;
 
-  auto *module = getModuleContext();
-  auto &ctx = module->getASTContext();
-
-  switch (getEffectiveCodeGenerationModel()) {
+  switch (model) {
   case CodeGenerationModel::Implementation:
     // When deferring all code generation, declarations are emitted as late
     // as possible, so they must have non-unique definitions.
@@ -2983,6 +2986,16 @@ bool ValueDecl::hasNonUniqueDefinition() const {
     return false;
   }
   llvm_unreachable("covered switch");
+}
+
+bool ValueDecl::hasNonUniqueDefinition() const {
+  return ::hasNonUniqueDefinition(getEffectiveCodeGenerationModel(),
+                                  getModuleContext());
+}
+
+bool DeclContext::hasNonUniqueCode() const {
+  return ::hasNonUniqueDefinition(getCodeGenerationModelOfCode(),
+                                  getParentModule());
 }
 
 PatternBindingDecl::PatternBindingDecl(SourceLoc StaticLoc,
@@ -11298,45 +11311,6 @@ Type AbstractFunctionDecl::getMethodInterfaceType() const {
   return Ty->castTo<AnyFunctionType>()->getResult();
 }
 
-// These helpers are copied from ImporterImpl.h.
-// FIXME: Refactor C array helpers (these might become Decl methods)
-template <typename DeclTy>
-static DeclTy *getDeclForCounterpartCArrayProjection(const DeclTy *decl) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || !attr->getCounterpart())
-    return nullptr;
-
-  return dyn_cast_or_null<DeclTy>(attr->getCounterpart());
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjection(DeclTy *decl,
-                                          CArrayProjection projection) {
-  if (!decl)
-    return nullptr;
-  auto *attr = decl->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  if (!attr || attr->getProjection() == projection)
-    return decl;
-
-  auto *counterpart = getDeclForCounterpartCArrayProjection(decl);
-  if (!counterpart)
-    return nullptr;
-  auto *counterpartAttr =
-      counterpart->getAttrs().template getAttribute<CArrayProjectionAttr>();
-  return counterpartAttr && counterpartAttr->getProjection() == projection
-             ? counterpart : nullptr;
-}
-
-template <typename DeclTy>
-static DeclTy *getDeclForCArrayProjectionMatching(DeclTy *decl,
-                                                  const ValueDecl *reference) {
-  auto *attr = reference->getAttrs().getAttribute<CArrayProjectionAttr>();
-  return attr ? getDeclForCArrayProjection(decl, attr->getProjection())
-              : decl;
-}
-
 AbstractFunctionDecl *AbstractFunctionDecl::getAsyncAlternative() const {
   // Async functions can't have async alternatives
   if (hasAsync())
@@ -12163,8 +12137,11 @@ ParamDecl *AbstractFunctionDecl::getImplicitSelfDecl(bool createIfNeeded) {
 }
 
 bool AbstractFunctionDecl::hasSelfInLifetimeDependenceIndices() const {
+  // A constructor template's Clang node is its FunctionTemplateDecl.
+  auto *clangDecl = getClangDecl();
   return isInstanceMethod() &&
-         !isa_and_nonnull<clang::CXXConstructorDecl>(getClangDecl());
+         !isa_and_nonnull<clang::CXXConstructorDecl>(
+             clangDecl ? clangDecl->getAsFunction() : nullptr);
 }
 
 unsigned AbstractFunctionDecl::getLifetimeDependenceResultIndex() const {
