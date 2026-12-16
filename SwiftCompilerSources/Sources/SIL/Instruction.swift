@@ -150,6 +150,10 @@ public class Instruction : CustomStringConvertible, Hashable {
     return bridged.isAllocatingStack()
   }
 
+  public final var isDeallocatingStack: Bool {
+    return bridged.isDeallocatingStack()
+  }
+
   public final var hasUnspecifiedSideEffects: Bool {
     return bridged.mayHaveSideEffects()
   }
@@ -645,6 +649,10 @@ final public class DiagnoseInst : Instruction, UnaryInstruction {
     /// The marked address holds `self` in a derived class initializer, which may be used before `super.init`
     /// initializes its superclass part.
     case missingSuperInit
+    
+    /// The marked address was left partially initialized with an active
+    /// deinit.
+    case partiallyInitializedDeinit
   }
 
   public var kind: DiagnoseKind { DiagnoseKind(rawValue: bridged.Diagnose_getKind())! }
