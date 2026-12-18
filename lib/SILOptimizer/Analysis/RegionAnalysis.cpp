@@ -459,6 +459,7 @@ struct TermArgSources {
     case TermKind::YieldInst:
     case TermKind::UnwindInst:
     case TermKind::TryApplyInst:
+    case TermKind::TryBeginApplyInst:
     case TermKind::SwitchValueInst:
     case TermKind::SwitchEnumInst:
     case TermKind::SwitchEnumAddrInst:
@@ -2007,6 +2008,10 @@ struct PartitionOpBuilder {
         PartitionOp::UndoSend(lookupValueID(representative), unsendingInst));
   }
 
+  /// Undo the sends by \p sendingOps after \p unsendingInst.
+  void addUndoSendByOperands(ArrayRef<Operand *> sendingOps,
+                             SILInstruction *unsendingInst);
+
   void addMerge(TrackableValue destValue, Operand *srcOperand,
                 RegionMergeReason reason = RegionMergeReason::Unknown) {
     if (destValue.isSendable())
@@ -2310,6 +2315,10 @@ class PartitionOpTranslator {
 
   RegionAnalysisValueMap &valueMap;
 
+  /// Creates the sets of operands that UndoSendByOperands ops undo the sends
+  /// of. The same factory creates the sets of operands that sent each region.
+  SendingOperandSetFactory &ptrSetFactory;
+
   void gatherFlowInsensitiveInformationBeforeDataflow() {
     REGIONBASEDISOLATION_LOG(llvm::dbgs()
                              << SEP_STR
@@ -2546,11 +2555,15 @@ class PartitionOpTranslator {
       auto trackedValue = tryToTrackValue(op.get());
       if (!trackedValue || trackedValue->value.isSendable())
         continue;
-      builder.addUndoSend(trackedValue->value, argument->getUser());
       unsentCaptures.push_back(&op);
     }
     if (unsentCaptures.empty())
       return;
+
+    // Only undo the sends by the closure. If a capture's region was also sent
+    // by something else, such as a `sending` argument of the call, it stays
+    // sent.
+    builder.addUndoSendByOperands(unsentCaptures, argument->getUser());
 
     // The other non-sending arguments and results of the call are already in
     // the closure's region, so merge into any one of them. If there are none,
@@ -2585,10 +2598,11 @@ class PartitionOpTranslator {
 public:
   PartitionOpTranslator(SILFunction *function, PostOrderFunctionInfo *pofi,
                         RegionAnalysisValueMap &valueMap,
-                        IsolationHistory::Factory &historyFactory)
+                        IsolationHistory::Factory &historyFactory,
+                        SendingOperandSetFactory &ptrSetFactory)
       : function(function), initialEntryBlockPartition(),
         partialApplyReachabilityDataflow(function, valueMap, pofi),
-        valueMap(valueMap) {
+        valueMap(valueMap), ptrSetFactory(ptrSetFactory) {
     builder.translator = this;
 
     REGIONBASEDISOLATION_LOG(
@@ -2664,6 +2678,10 @@ public:
 
   RegionAnalysisValueMap &getValueMap() const { return valueMap; }
 
+  SendingOperandSetFactory &getOperandSetFactory() const {
+    return ptrSetFactory;
+  }
+
 private:
   TrackableValueLookupResult
   getTrackableValue(SILValue value,
@@ -2732,6 +2750,13 @@ public:
       if (tryApplyInst->getErrorBB()->getNumArguments() > 0) {
         foundResults.emplace_back(tryApplyInst->getErrorBB()->getArgument(0));
       }
+      return;
+    }
+
+    if (auto *tryBeginApplyInst = dyn_cast<TryBeginApplyInst>(inst)) {
+      copy(tryBeginApplyInst->getNormalBB()->getArguments(),
+           std::back_inserter(foundResults));
+      foundResults.emplace_back(tryBeginApplyInst->getErrorBB()->getArgument(0));
       return;
     }
 
@@ -3276,10 +3301,10 @@ public:
 
     if (auto *eai = dyn_cast<EndApplyInst>(inst)) {
       // FIXME: This might not be not entirely correct.
-      auto *bai = eai->getBeginApply();
+      auto *coroutine = eai->getBeginApply().getInstruction();
       return translateSILMultiAssign(
           eai->getResults(), ArrayRef<Operand *>(),
-          makeOperandRefRange(bai->getAllOperands()), {});
+          makeOperandRefRange(coroutine->getAllOperands()), {});
     }
 
     auto fas = FullApplySite::isa(inst);
@@ -4052,6 +4077,14 @@ void PartitionOpBuilder::print(llvm::raw_ostream &os) const {
 #endif
 }
 
+void PartitionOpBuilder::addUndoSendByOperands(ArrayRef<Operand *> sendingOps,
+                                               SILInstruction *unsendingInst) {
+  SmallVector<Operand *, 4> sortedOps(sendingOps);
+  sortUnique(sortedOps);
+  currentInstPartitionOps->emplace_back(PartitionOp::UndoSendByOperands(
+      translator->getOperandSetFactory().get(sortedOps), unsendingInst));
+}
+
 void PartitionOpBuilder::addRequire(TrackableValue value,
                                     PartitionOp::Options options) {
   if (value.isSendable())
@@ -4425,6 +4458,7 @@ CONSTANT_TRANSLATION(BeginApplyInst, Apply)
 CONSTANT_TRANSLATION(BuiltinInst, Apply)
 CONSTANT_TRANSLATION(TryApplyInst, Apply)
 CONSTANT_TRANSLATION(EndApplyInst, Apply)
+CONSTANT_TRANSLATION(TryBeginApplyInst, Apply)
 
 //===---
 // Asserting
@@ -5212,8 +5246,8 @@ RegionAnalysisFunctionInfo::RegionAnalysisFunctionInfo(
     return;
   }
 
-  translator = new (allocator)
-      PartitionOpTranslator(fn, pofi, valueMap, isolationHistoryFactory);
+  translator = new (allocator) PartitionOpTranslator(
+      fn, pofi, valueMap, isolationHistoryFactory, ptrSetFactory);
   blockStates.emplace(fn, [this](SILBasicBlock *block) -> BlockPartitionState {
     return BlockPartitionState(block, *translator, ptrSetFactory,
                                isolationHistoryFactory,
@@ -5558,11 +5592,12 @@ static FunctionTest PartitionOpsTest(
     [](auto &function, auto &arguments, auto &test) {
       llvm::BumpPtrAllocator allocator;
       IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+      SendingOperandSetFactory ptrSetFactory(allocator);
       RegionAnalysisValueMap valueMap(&function);
       PartitionOpTranslator translator(
           &function,
           test.template getAnalysis<PostOrderAnalysis>()->get(&function),
-          valueMap, historyFactory);
+          valueMap, historyFactory, ptrSetFactory);
 
       auto *valueInst = arguments.takeInstruction();
       assert(valueInst);
@@ -5585,11 +5620,12 @@ static FunctionTest PartitionOpsBlockLoweringTest(
     [](auto &function, auto &arguments, auto &test) {
       llvm::BumpPtrAllocator allocator;
       IsolationHistory::Factory historyFactory(allocator, /*enabled=*/true);
+      SendingOperandSetFactory ptrSetFactory(allocator);
       RegionAnalysisValueMap valueMap(&function);
       PartitionOpTranslator translator(
           &function,
           test.template getAnalysis<PostOrderAnalysis>()->get(&function),
-          valueMap, historyFactory);
+          valueMap, historyFactory, ptrSetFactory);
 
       auto *blockInst = arguments.takeBlock();
       assert(blockInst);

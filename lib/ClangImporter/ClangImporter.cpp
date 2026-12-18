@@ -258,29 +258,10 @@ namespace {
         Impl.getClangInstance()->getPreprocessorOpts().ImplicitPCHInclude =
             PCH.value();
         Impl.IsReadingBridgingPCH = true;
-        Impl.setSinglePCHImport(PCH.value());
+        Impl.setSinglePCHImport(PCH);
       }
 
       return true;
-    }
-  };
-
-  class StdStringMemBuffer : public llvm::MemoryBuffer {
-    const std::string storage;
-    const std::string name;
-  public:
-    StdStringMemBuffer(std::string &&source, StringRef name)
-        : storage(std::move(source)), name(name.str()) {
-      init(storage.data(), storage.data() + storage.size(),
-           /*null-terminated=*/true);
-    }
-
-    StringRef getBufferIdentifier() const override {
-      return name;
-    }
-
-    BufferKind getBufferKind() const override {
-      return MemoryBuffer_Malloc;
     }
   };
 
@@ -1356,7 +1337,7 @@ ClangImporter::getOrCreatePCH(const ClangImporterOptions &ImporterOptions,
     }
   }
 
-  return PCHFilename.value();
+  return PCHFilename;
 }
 
 std::string
@@ -3475,11 +3456,6 @@ ClangImporter::Implementation::importSourceLoc(clang::SourceLocation loc) {
   return BuffersForDiagnostics.resolveSourceLocation(Instance->getSourceManager(), loc);
 }
 
-SourceRange
-ClangImporter::Implementation::importSourceRange(clang::SourceRange range) {
-  return SourceRange(importSourceLoc(range.getBegin()), importSourceLoc(range.getEnd()));
-}
-
 #pragma mark Importing names
 
 clang::DeclarationName
@@ -3837,27 +3813,6 @@ static bool isVisibleFromModule(const ClangModuleUnit *ModuleFilter,
 
 
 namespace {
-class ClangVectorDeclConsumer : public clang::VisibleDeclConsumer {
-  std::vector<clang::NamedDecl *> results;
-public:
-  ClangVectorDeclConsumer() = default;
-
-  void FoundDecl(clang::NamedDecl *ND, clang::NamedDecl *Hiding,
-                 clang::DeclContext *Ctx, bool InBaseClass) override {
-    if (!ND->getIdentifier())
-      return;
-
-    if (ND->isModulePrivate())
-      return;
-
-    results.push_back(ND);
-  }
-
-  llvm::MutableArrayRef<clang::NamedDecl *> getResults() {
-    return results;
-  }
-};
-
 class FilteringVisibleDeclConsumer : public swift::VisibleDeclConsumer {
   swift::VisibleDeclConsumer &NextConsumer;
   const ClangModuleUnit *ModuleFilter;
@@ -5385,7 +5340,7 @@ void CArrayProjectionVerifier::verifyCounterpartConsistency(
   // Check the accessors on a stored variable's modern projection. Since they
   // have no counterparts, we must work starting from the stored property.
   if (auto *storedVar = dyn_cast<VarDecl>(counterpart)) {
-    if (storedVar && storedVar->hasStorage()) {
+    if (storedVar->hasStorage()) {
       auto *modernVar = cast<VarDecl>(modern);
       auto *getter = modernVar->getAccessor(AccessorKind::Get);
       auto *setter = modernVar->getAccessor(AccessorKind::Set);
@@ -6415,12 +6370,9 @@ static bool checkConditionalParams(
     const auto &argList = specDecl->getTemplateArgs();
     for (auto argToCheck : argumentsToCheck) {
       auto arg = argList[argToCheck.first];
-      llvm::SmallVector<clang::TemplateArgument, 1> nonPackArgs;
-      if (arg.getKind() == clang::TemplateArgument::Pack) {
-        auto pack = arg.getPackAsArray();
-        nonPackArgs.assign(pack.begin(), pack.end());
-      } else
-        nonPackArgs.push_back(arg);
+      auto nonPackArgs = arg.getKind() == clang::TemplateArgument::Pack
+                             ? arg.getPackAsArray()
+                             : ArrayRef<clang::TemplateArgument>(arg);
       for (auto nonPackArg : nonPackArgs) {
         if (nonPackArg.getKind() != clang::TemplateArgument::Type) {
           if (impl && impl->DiagnosedConditionalAttrParams
@@ -7994,11 +7946,22 @@ static bool haveSameParameterTypes(const ValueDecl *a, const ValueDecl *b) {
   auto paramsA = paramsOf(a), paramsB = paramsOf(b);
   if (paramsA.size() != paramsB.size())
     return false;
+  const auto *clangA = dyn_cast_or_null<clang::FunctionDecl>(a->getClangDecl());
+  const auto *clangB = dyn_cast_or_null<clang::FunctionDecl>(b->getClangDecl());
+  // Compare a cell as the parameter it spells.
+  auto typeOf = [](Type type, const clang::FunctionDecl *other,
+                   unsigned index) {
+    if (other && index < other->getNumParams())
+      if (Type projected = importer::getCellParameterProjection(
+              type, other->getParamDecl(index)->getType()))
+        return projected;
+    return type;
+  };
   for (auto i : indices(paramsA)) {
     // Compare canonical types, on the same `getOldType()`s, exactly what
     // `ObjCImplementationChecker` does.
-    if (paramsA[i].getOldType()->getCanonicalType() !=
-        paramsB[i].getOldType()->getCanonicalType())
+    if (typeOf(paramsA[i].getOldType(), clangB, i)->getCanonicalType() !=
+        typeOf(paramsB[i].getOldType(), clangA, i)->getCanonicalType())
       return false;
   }
   return true;
@@ -10978,6 +10941,64 @@ importer::getCxxOperatorKind(StringRef name) {
   return std::nullopt;
 }
 
+Type importer::getCellReferent(Type type, bool &isConst) {
+  if (Type object = type->getOptionalObjectType())
+    type = object;
+  auto *ref = type->getAs<StructType>();
+  if (!ref || !ref->hasGenericArgs() ||
+      ref->getDecl() != ref->getASTContext().getRefDecl())
+    return Type();
+  auto *cell = ref->getGenericArgs()[0]->getAs<StructType>();
+  if (!cell || !cell->hasGenericArgs())
+    return Type();
+  ASTContext &ctx = cell->getASTContext();
+  if (cell->getDecl() == ctx.getCellDecl())
+    isConst = true;
+  else if (cell->getDecl() == ctx.getMutableCellDecl())
+    isConst = false;
+  else
+    return Type();
+  return cell->getGenericArgs()[0];
+}
+
+/// Whether \p type is a `__single` pointer.
+static bool isSinglePointer(clang::QualType type) {
+  if (!type->isPointerType())
+    return false;
+  while (const auto *attributed = type->getAs<clang::AttributedType>()) {
+    if (attributed->getAttrKind() == clang::attr::PtrSingle)
+      return true;
+    type = attributed->getModifiedType();
+  }
+  return false;
+}
+
+Type importer::getCellParameterProjection(Type type,
+                                          clang::QualType clangType) {
+  bool isConst;
+  Type referent = getCellReferent(type, isConst);
+  bool isReference = clangType->isLValueReferenceType();
+  if (!referent || !(isReference || isSinglePointer(clangType)) ||
+      clangType->getPointeeType().isConstQualified() != isConst)
+    return Type();
+  // A reference or a pointer to a foreign reference type imports as the
+  // object itself.
+  if (clangType->getPointeeType()->isRecordType() &&
+      referent->isForeignReferenceType())
+    return Type();
+  bool isOptional = bool(type->getOptionalObjectType());
+  if (isReference) {
+    // A reference cannot be null.
+    if (isOptional)
+      return Type();
+    return isConst ? referent : InOutType::get(referent);
+  }
+  // A pointer that may be null imports as an optional.
+  Type pointer = referent->wrapInPointer(isConst ? PTK_UnsafePointer
+                                                 : PTK_UnsafeMutablePointer);
+  return isOptional ? Type(OptionalType::get(pointer)) : pointer;
+}
+
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
                                       const clang::RecordDecl *base) {
   auto *classTemplate = symbolicClass->getDescribedClassTemplate();
@@ -11062,8 +11083,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
 
             while (specDecl && !conditionalParams.empty()) {
               auto templateDecl = specDecl->getSpecializedTemplate();
-              for (auto [idx, param] :
-                   llvm::enumerate(*templateDecl->getTemplateParameters()))
+              for (auto *param : *templateDecl->getTemplateParameters())
                 conditionalParams.erase(param->getName());
 
               const clang::DeclContext *dc = specDecl;

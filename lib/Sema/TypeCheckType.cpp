@@ -2279,8 +2279,10 @@ static SelfTypeKind getSelfTypeKind(DeclContext *dc,
   if (!typeDC->getSelfClassDecl())
     return SelfTypeKind::StaticSelf;
 
-  // For foreign reference types `Self` is a shorthand for the nominal type.
-  if (typeDC->getSelfClassDecl()->isForeignReferenceType())
+  // For foreign reference types and their Swift subclasses `Self` is a
+  // shorthand for the nominal type, since their metadata cannot be loaded from
+  // an instance.
+  if (typeDC->getSelfClassDecl()->getForeignReferenceSuperclassOrSelf())
     return SelfTypeKind::StaticSelf;
 
   // In class methods, 'Self' is the DynamicSelfType and can only appear in
@@ -2324,6 +2326,20 @@ void TypeResolver::diagnoseGenericArgumentsOnSelf(
         .fixItReplace(repr->getNameLoc().getSourceRange(),
                       declaredType.getString());
   }
+}
+
+bool TypeChecker::diagnoseExperimentalAnyReference(SourceLoc loc,
+                                                   const DeclContext *dc) {
+  auto &ctx = dc->getASTContext();
+  auto *sourceFile = dc->getParentSourceFile();
+  if (ctx.LangOpts.hasFeature(Feature::AnyReference) ||
+      (sourceFile && (sourceFile->Kind == SourceFileKind::Interface ||
+                      sourceFile->Kind == SourceFileKind::SIL)))
+    return false;
+
+  ctx.Diags.diagnose(loc, diag::type_requires_experimental_feature,
+                     "_AnyReference", "AnyReference");
+  return true;
 }
 
 NeverNullType
@@ -2468,6 +2484,11 @@ TypeResolver::resolveUnqualifiedIdentTypeRepr(UnqualifiedIdentTypeRepr *repr,
       repr->setInvalid();
       return ErrorType::get(ctx);
     }
+
+    if (repr->getLoc().isValid() && isa<TypeAliasDecl>(currentDecl) &&
+        currentDecl->isStdlibDecl() &&
+        currentDecl->getName().is("_AnyReference"))
+      TypeChecker::diagnoseExperimentalAnyReference(repr->getLoc(), DC);
 
     repr->setValue(currentDecl, currentDC);
     return current;

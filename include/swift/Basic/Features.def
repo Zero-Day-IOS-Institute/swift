@@ -600,7 +600,7 @@ EXPERIMENTAL_FEATURE(CoroutineFunctions, false)
 
 /// Single-yield functions, declared with `-> yield T`, `-> yield borrow T`
 /// or `-> yield inout T`.
-EXPERIMENTAL_FEATURE(SingleYieldFunctions, false)
+EXPERIMENTAL_FEATURE(SingleYieldFunctions, true)
 
 EXPERIMENTAL_FEATURE(AddressableParameters, true)
 SUPPRESSIBLE_EXPERIMENTAL_FEATURE(AddressableTypes, true)
@@ -764,6 +764,9 @@ EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE(NewMoveChecker, true)
 /// imports as in the legacy projection) in the signatures of `@objc` and `@c`
 /// declarations.
 EXPERIMENTAL_FEATURE(ObjCAttrAllowsCArrays, true)
+
+/// Allow spelling and conforming to `AnyReference`.
+EXPERIMENTAL_FEATURE(AnyReference, true)
 
 #undef EXPERIMENTAL_FEATURE_EXCLUDED_FROM_MODULE_INTERFACE
 #undef EXPERIMENTAL_FEATURE

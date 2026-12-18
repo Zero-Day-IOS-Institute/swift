@@ -505,6 +505,31 @@ public:
   }
 };
 
+/// A fixed-size cache of canonical types known not to expose unusable foreign
+/// types, for diagnosing a batch of uses. Types can be evicted, so a type that
+/// is not in the cache may or may not expose an unusable type.
+class UsableForeignTypeCache {
+  static constexpr unsigned NumSlots = 256;
+  const TypeBase *Slots[NumSlots] = {};
+
+  static unsigned getSlot(CanType type) {
+    return llvm::DenseMapInfo<const TypeBase *>::getHashValue(
+               type.getPointer()) %
+           NumSlots;
+  }
+
+public:
+  bool contains(CanType type) const {
+    ASSERT(type && "a null type would match an empty slot");
+    return Slots[getSlot(type)] == type.getPointer();
+  }
+
+  void insert(CanType type) {
+    ASSERT(type && "a null type would match an empty slot");
+    Slots[getSlot(type)] = type.getPointer();
+  }
+};
+
 /// Implementation of the Clang importer.
 class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation final
   : public LazyMemberLoader,
@@ -515,7 +540,7 @@ class LLVM_LIBRARY_VISIBILITY ClangImporter::Implementation final
 
 public:
   Implementation(ASTContext &ctx, DependencyTracker *dependencyTracker);
-  ~Implementation();
+  ~Implementation() override;
 
   void setDWARFImporterDelegate(DWARFImporterDelegate *dwarfImporterDelegate) {
     DWARFImporter = dwarfImporterDelegate;
@@ -1104,10 +1129,6 @@ public:
         toRawPtrAndError.setInt(Error::NotAFunction);
     }
 
-    bool isAnnotated() const {
-      return toSmartPtrAndError.getInt() != Error::Missing;
-    }
-
     bool isValidated() const {
       return toRawPtrAndError.getInt() != Error::NotYetValidated;
     }
@@ -1383,7 +1404,11 @@ public:
   ///   - resilient types, since their storage is hidden; and
   ///   - C++ records that C++ copies and destroys, i.e., records with a public
   ///     copy constructor and a non-trivial destructor.
-  UnusableForeignType exposesUnusableForeignType(Type type);
+  ///
+  /// Skips the types in \p usableTypes, and adds the types found not to expose
+  /// an unusable type.
+  UnusableForeignType exposesUnusableForeignType(
+      CanType type, UsableForeignTypeCache &usableTypes);
 
   /// Declarations and expressions to check for unusable foreign types, in the
   /// order they were type-checked.
@@ -1748,9 +1773,6 @@ public:
 
   /// Import the given Clang source location into Swift.
   SourceLoc importSourceLoc(clang::SourceLocation loc);
-
-  /// Import the given Clang source range into Swift.
-  SourceRange importSourceRange(clang::SourceRange loc);
 
   /// Import the given Clang preprocessor macro as a Swift value decl.
   ///

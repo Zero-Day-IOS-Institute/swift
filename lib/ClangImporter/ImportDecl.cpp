@@ -1934,8 +1934,6 @@ namespace {
       return forwardDeclaration;
     }
 
-    SwiftDeclSynthesizer &getSynthesizer() { return synthesizer; }
-
     Decl *VisitDecl(const clang::Decl *decl) {
       return nullptr;
     }
@@ -2293,14 +2291,13 @@ namespace {
       if (!DC)
         return nullptr;
 
-      // Check for swift_newtype
-      if (!SwiftType)
+      if (!SwiftType) {
+        // Check for swift_newtype
         if (auto newtypeAttr =
                 getSwiftNewtypeAttr(Decl, getVersionWithoutProjection()))
           if (auto newtype = importSwiftNewtype(Decl, newtypeAttr, DC, Name))
             return newtype;
 
-      if (!SwiftType) {
         // Note that the code below checks to see if the typedef allows
         // bridging, i.e. if the imported typealias should name a bridged type
         // or the original C type.
@@ -2484,15 +2481,11 @@ namespace {
 
         // If this is an error enum, form the error wrapper type,
         // which is a struct containing an NSError instance.
-        ProtocolDecl *bridgedNSError = nullptr;
         ClassDecl *nsErrorDecl = nullptr;
-        ProtocolDecl *errorCodeProto = nullptr;
         if (enumInfo.isErrorEnum() &&
-            (bridgedNSError =
-               C.getProtocol(KnownProtocolKind::BridgedStoredNSError)) &&
+            C.getProtocol(KnownProtocolKind::BridgedStoredNSError) &&
             (nsErrorDecl = C.getNSErrorDecl()) &&
-            (errorCodeProto =
-               C.getProtocol(KnownProtocolKind::ErrorCodeProtocol))) {
+            C.getProtocol(KnownProtocolKind::ErrorCodeProtocol)) {
           assert(
               decl->getAccess() != clang::AS_private &&
               decl->getAccess() != clang::AS_protected &&
@@ -4284,26 +4277,26 @@ namespace {
     }
 
     /// Handles special functions such as subscripts and dereference operators.
-    bool processSpecialImportedFunc(FuncDecl *func, ImportedName importedName,
+    void processSpecialImportedFunc(FuncDecl *func, ImportedName importedName,
                                     const clang::FunctionDecl *clangFunc) {
       auto cxxOperatorKind = clangFunc->getOverloadedOperator();
       if (cxxOperatorKind == clang::OverloadedOperatorKind::OO_None)
-        return true;
+        return;
       // If this operator was renamed via swift_name attribute, the imported
       // Swift function already has the specified name. Do not apply any special
       // handling to it.
       if (importedName.hasCustomName())
-        return true;
+        return;
 
       auto dc = func->getDeclContext();
       auto typeDecl = dc->getSelfNominalTypeDecl();
       if (!typeDecl)
-        return true;
+        return;
 
       if (importedName.isSubscriptAccessor())
         // Subscript accessors do not need any special handling applied here.
         // They are fixed up in lookupAndImportSubscripts().
-        return true;
+        return;
 
       // Check if this method _is_ an overloaded operator but is not a
       // call / subscript / dereference / increment. Those
@@ -4358,10 +4351,7 @@ namespace {
 
         // Make sure the synthesized decl can be found by lookupDirect.
         typeDecl->addMemberToLookupTable(opFuncDecl);
-        return true;
       }
-
-      return true;
     }
 
     Decl *importFunctionDecl(
@@ -4764,9 +4754,7 @@ namespace {
         }
         func->setAccess(getAccessLevel(decl));
 
-        bool success = processSpecialImportedFunc(func, importedName, decl);
-        if (!success)
-          return nullptr;
+        processSpecialImportedFunc(func, importedName, decl);
       }
 
       result->setIsObjC(false);
@@ -5968,10 +5956,7 @@ namespace {
           return nullptr;
         clonedMethod->overwriteAccess(getAccessLevel(decl));
 
-        bool success = processSpecialImportedFunc(clonedMethod, importedName,
-                                                  targetMethod);
-        if (!success)
-          return nullptr;
+        processSpecialImportedFunc(clonedMethod, importedName, targetMethod);
 
         return clonedMethod;
       }
@@ -6195,23 +6180,11 @@ namespace {
       ////
       // Combine the getter and the VarDecl into a computed property.
 
-      // NOTE: since it's an ObjC method we're turning into a Swift computed
-      // property, we infer that it has no ObjC 'atomic' guarantees.
-      auto inferredObjCPropertyAttrs =
-          static_cast<clang::ObjCPropertyAttribute::Kind>
-          ( clang::ObjCPropertyAttribute::Kind::kind_readonly
-          | clang::ObjCPropertyAttribute::Kind::kind_nonatomic
-          | (decl->isInstanceMethod()
-              ? clang::ObjCPropertyAttribute::Kind::kind_class
-              : clang::ObjCPropertyAttribute::Kind::kind_noattr)
-          );
-
       // FIXME: Fake locations for '{' and '}'?
       propDecl->setIsSetterMutating(false);
       ClangImporter::Implementation::makeComputed(propDecl, getter,
                                                   /*setter=*/nullptr);
       addObjCAttribute(propDecl, Impl.importIdentifier(decl->getIdentifier()));
-      applyPropertyOwnership(propDecl, inferredObjCPropertyAttrs);
 
       ////
       // Check correctness
