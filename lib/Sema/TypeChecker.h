@@ -378,10 +378,7 @@ void checkExistentialTypes(ASTContext &ctx,
 /// \param member The member whose type projection is being computed.
 /// \param baseTy The base type that will be substituted for the 'Self' of the
 /// member.
-/// \param useArchetypes Whether to use context archetypes for outer generic
-/// parameters if the class is nested inside a generic function.
-Type substMemberTypeWithBase(TypeDecl *member, Type baseTy,
-                             bool useArchetypes = true);
+Type substMemberTypeWithBase(TypeDecl *member, Type baseTy);
 
 /// Determine whether this is a "pass-through" typealias, which has the
 /// same type parameters as the nominal type it references and specializes
@@ -1145,7 +1142,7 @@ void checkConcurrencyAvailability(SourceRange ReferenceRange,
 ///
 /// An ignored expression is one that is not nested within a larger
 /// expression or statement.
-void checkIgnoredExpr(Expr *E);
+void checkIgnoredExpr(Expr *E, const DeclContext *DC);
 
 /// Type check a 'distributed actor' declaration.
 void checkDistributedActor(SourceFile *SF, NominalTypeDecl *decl);

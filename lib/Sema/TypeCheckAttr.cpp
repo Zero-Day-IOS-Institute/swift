@@ -4865,7 +4865,7 @@ void AttributeChecker::visitDiscardableResultAttr(DiscardableResultAttr *attr) {
   if (auto *FD = dyn_cast<FuncDecl>(D)) {
     if (auto result = FD->getResultInterfaceType()) {
       auto resultIsVoid = result->isVoid();
-      if (resultIsVoid || result->isUninhabited()) {
+      if (resultIsVoid || result->isUninhabited(FD)) {
         diagnoseAndRemoveAttr(attr,
                               diag::discardable_result_on_void_never_function,
                               resultIsVoid);
@@ -7330,6 +7330,8 @@ static bool conformsToDifferentiable(Type type,
   auto &ctx = type->getASTContext();
   auto *differentiableProto =
       ctx.getProtocol(KnownProtocolKind::Differentiable);
+  if (!differentiableProto)
+    return false;
   auto conf = checkConformance(type, differentiableProto);
   if (conf.isInvalid())
     return false;

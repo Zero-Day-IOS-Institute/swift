@@ -489,12 +489,32 @@ public:
   /// semantics?
   bool hasReferenceSemantics();
 
-  /// Is this a nominally uninhabited type, such as 'Never'?
-  bool isUninhabited();
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given module that has the given resilience expansion?
+  ///
+  /// An enum with no cases is inhabited if it's resilient from that point of
+  /// view, since a future version of its module may add cases.
+  bool isUninhabited(ModuleDecl *useModule, ResilienceExpansion expansion);
 
-  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)'?
-  bool isStructurallyUninhabited();
-  
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the given context?
+  bool isUninhabited(const DeclContext *useDC);
+
+  /// Is this a nominally uninhabited type, such as 'Never', from the point of
+  /// view of code in the module that defines it? Use this only where there's
+  /// no use site, such as the foreign-language interface of a declaration.
+  bool isUninhabitedInDefiningModule();
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given module that has the given resilience
+  /// expansion?
+  bool isStructurallyUninhabited(ModuleDecl *useModule,
+                                 ResilienceExpansion expansion);
+
+  /// Is this an uninhabited type, such as 'Never' or '(Never, Int)', from the
+  /// point of view of code in the given context?
+  bool isStructurallyUninhabited(const DeclContext *useDC);
+
   /// Is this the 'Any' type?
   bool isAny();
 
@@ -1071,22 +1091,16 @@ public:
 
   /// Retrieve the superclass of this type.
   ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  ///
   /// \returns The superclass of this type, or a null type if it has no
   ///          superclass.
-  Type getSuperclass(bool useArchetypes = true);
+  Type getSuperclass();
 
   /// Retrieve the root class of this type by repeatedly retrieving the
   /// superclass.
   ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  ///
   /// \returns The base class of this type, or this type itself if it has no
   ///          superclasses.
-  Type getRootClass(bool useArchetypes = true);
+  Type getRootClass();
 
   /// True if this type is the exact superclass of another type.
   ///
@@ -1114,11 +1128,7 @@ public:
   ///
   /// Calling `C<String, NSObject>`->getSuperclassForDecl(`A`) will return
   /// `A<Int, NSObject>`.
-  ///
-  /// \param useArchetypes Whether to use context archetypes for outer generic
-  /// parameters if the class is nested inside a generic function.
-  Type getSuperclassForDecl(const ClassDecl *classDecl,
-                            bool useArchetypes = true);
+  Type getSuperclassForDecl(const ClassDecl *classDecl);
 
   /// True if this type is the superclass of another type, or a generic
   /// type that could be bound to the superclass.
@@ -1297,12 +1307,10 @@ public:
   /// In Case 2) and 3), the substitution map has the generic signature of the dc,
   /// and not the nominal. In Case 1), this is the same as the no-argument overload
   /// of getContextSubstitutionMap().
-  SubstitutionMap getContextSubstitutionMap(const DeclContext *dc,
-                                            GenericEnvironment *genericEnv=nullptr);
+  SubstitutionMap getContextSubstitutionMap(const DeclContext *dc);
 
   /// Deprecated version of the above.
-  TypeSubstitutionMap getContextSubstitutions(const DeclContext *dc,
-                                              GenericEnvironment *genericEnv=nullptr);
+  TypeSubstitutionMap getContextSubstitutions(const DeclContext *dc);
 
   /// Get the substitutions to apply to the type of the given member as seen
   /// from this base type.
