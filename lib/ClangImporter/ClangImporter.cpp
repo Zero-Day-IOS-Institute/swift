@@ -594,9 +594,10 @@ static void addDefaultPICArgument(std::vector<std::string> &invocationArgStrs,
     llvm::append_values(invocationArgStrs, "-fPIC");
 }
 
-void importer::getNormalInvocationArguments(
-    std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
-    bool ignoreClangTarget) {
+/// Add command-line arguments for a normal import of Clang code.
+static void
+getNormalInvocationArguments(std::vector<std::string> &invocationArgStrs,
+                             ASTContext &ctx, bool ignoreClangTarget) {
   const auto &LangOpts = ctx.LangOpts;
   llvm::Triple triple = LangOpts.Target;
   // Use clang specific target triple if given.
@@ -992,7 +993,8 @@ getEmbedBitcodeInvocationArguments(std::vector<std::string> &invocationArgStrs,
   addDefaultPICArgument(invocationArgStrs, ctx.LangOpts, ctx.LangOpts.Target);
 }
 
-void importer::addCommonInvocationArguments(
+/// Add command-line arguments common to all imports of Clang code.
+static void addCommonInvocationArguments(
     std::vector<std::string> &invocationArgStrs, ASTContext &ctx,
     bool requiresBuiltinHeadersInSystemModules, bool needSystemVFSOverlay,
     bool ignoreClangTarget) {
@@ -6479,6 +6481,8 @@ canDeriveNonEscapabilityFromMembers(const clang::CXXRecordDecl *decl) {
   return true;
 }
 
+namespace {
+
 /// An escapability verdict, with the reason behind it when it is Unknown.
 ///
 /// The reason is absent on paths that reach Unknown without recording one -- an
@@ -6489,6 +6493,8 @@ struct EscapabilityResult {
   CxxEscapability escapability;
   std::optional<importer::CxxUnknownEscapability> unknown;
 };
+
+} // end anonymous namespace
 
 /// The shared implementation of ClangTypeEscapability.
 static EscapabilityResult
@@ -7820,6 +7826,20 @@ findContextInterfaceAndImplementation(DeclContext *dc) {
   return constructResult(interfaceDecls, implDecls, classDecl, categoryName);
 }
 
+/// The overloaded operator named \p name, e.g. "operator==", if any.
+static std::optional<clang::OverloadedOperatorKind>
+getCxxOperatorKind(StringRef name) {
+  if (!name.starts_with("operator"))
+    return std::nullopt;
+  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
+       ++i) {
+    auto op = static_cast<clang::OverloadedOperatorKind>(i);
+    if (name == getCxxOperatorName(op))
+      return op;
+  }
+  return std::nullopt;
+}
+
 static void lookupRelatedFuncs(AbstractFunctionDecl *func,
                                llvm::SmallSetVector<ValueDecl *, 4> &results) {
   DeclName swiftName;
@@ -7850,7 +7870,7 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
   std::optional<clang::OverloadedOperatorKind> opKind;
   if (func->getAttrs().hasAttribute<CxxDeclAttr>()) {
     StringRef cxxName = func->getCDeclName();
-    opKind = importer::getCxxOperatorKind(cxxName);
+    opKind = getCxxOperatorKind(cxxName);
     if (opKind)
       foreignName =
           DeclName(ctx.getIdentifier(clang::getOperatorSpelling(*opKind)));
@@ -7858,29 +7878,59 @@ static void lookupRelatedFuncs(AbstractFunctionDecl *func,
       foreignName = DeclName(ctx.getIdentifier(cxxName));
   }
 
-  if (auto ty = func->getDeclContext()->getSelfNominalTypeDecl()) {
+  auto *ty = func->getDeclContext()->getSelfNominalTypeDecl();
+  // An instance method whose `self` is a `Ref` of a cell implements a method
+  // of the C++ record in the cell.
+  bool isConstCell;
+  NominalTypeDecl *cellSelfRecord =
+      func->isInstanceMember()
+          ? importer::getCellSelfRecord(func->getDeclContext(), isConstCell)
+          : nullptr;
+  if (cellSelfRecord)
+    ty = cellSelfRecord;
+
+  if (ty) {
     NLOptions options = {NLFlags::QualifiedDefault,
                          NLFlags::IgnoreAccessControl,
                          NLFlags::IgnoreMissingImports};
     // Lookup in the imported type's context applies module shadowing, which
     // lets a C++ member shadow the Swift extension members implementing it.
     if (importer::isClangNamespace(func->getDeclContext()) ||
-        importer::isClangCxxRecord(func->getDeclContext()))
+        importer::isClangCxxRecord(func->getDeclContext()) || cellSelfRecord)
       options -= NLFlags::RemoveNonVisible;
+    // The methods of a C++ record are also implemented in extensions of a
+    // `Ref` of a cell of the record.
+    NominalTypeDecl *ref = nullptr;
+    if (isa_and_nonnull<clang::CXXRecordDecl>(ty->getClangDecl()))
+      ref = ctx.getRefDecl();
     auto doLookup = [&](DeclName name) {
-      SmallVector<ValueDecl *, 4> found;
-      ty->lookupQualified({ty}, DeclNameRef(name), loc, options, found);
-      for (ValueDecl *vd : found) {
-        // Qualified lookup matches members by base name only, so a compound
-        // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
-        // compound name here to support overloads of different arity.
-        if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
-            vd->getName() != name)
+      for (NominalTypeDecl *nominal : {ty, ref}) {
+        if (!nominal)
           continue;
-        // A member inherited from a base class belongs to another C++ class.
-        if (vd->getDeclContext()->getSelfNominalTypeDecl() != ty)
-          continue;
-        results.insert(vd);
+        SmallVector<ValueDecl *, 4> found;
+        nominal->lookupQualified({nominal}, DeclNameRef(name), loc, options,
+                                 found);
+        for (ValueDecl *vd : found) {
+          // Qualified lookup matches members by base name only, so a compound
+          // query like `foo(_:)` also returns `foo(_:_:)`. Enforce the full
+          // compound name here to support overloads of different arity.
+          if (name.isCompoundName() && isa<AbstractFunctionDecl>(vd) &&
+              vd->getName() != name)
+            continue;
+          const auto *dc = vd->getDeclContext();
+          if (nominal == ty) {
+            // A member inherited from a base class belongs to another C++
+            // class.
+            if (dc->getSelfNominalTypeDecl() != ty)
+              continue;
+          } else {
+            bool isConst;
+            if (!vd->isInstanceMember() ||
+                importer::getCellSelfRecord(dc, isConst) != ty)
+              continue;
+          }
+          results.insert(vd);
+        }
       }
     };
     doLookup(swiftName);
@@ -7984,6 +8034,10 @@ selectImplementedOverloads(const AbstractFunctionDecl *func,
 
   if (selected.size() > 1) {
     auto isMutating = [](const Decl *decl) {
+      // A `Ref` of a `MutableCell` as `self` is a non-const `this`.
+      bool isConstCell;
+      if (importer::getCellSelfRecord(decl->getDeclContext(), isConstCell))
+        return !isConstCell;
       if (const auto *fd = dyn_cast<FuncDecl>(decl))
         return fd->isMutating();
       return false;
@@ -8857,7 +8911,7 @@ ClangImporter::instantiateCXXClassTemplate(
 const clang::CXXRecordDecl *
 ClangImporter::instantiateForeignReferenceSubclassShim(
     const clang::CXXRecordDecl *base, uint64_t swiftFieldsSize,
-    uint64_t swiftFieldsAlign) {
+    uint64_t swiftFieldsAlign, const clang::FunctionDecl *destroySwiftFields) {
   auto &ctx = Impl.SwiftContext;
 
   // Look up `__SwiftSubclassShim` in CxxShim module.
@@ -8872,6 +8926,9 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
       const_cast<clang::ClassTemplateDecl *>(dyn_cast<clang::ClassTemplateDecl>(
           templateResults.front()->getClangDecl()));
 
+  ASSERT(destroySwiftFields && "subclass shim without a DestroyFields thunk");
+  auto destroyFn = const_cast<clang::FunctionDecl *>(destroySwiftFields);
+
   auto &clangCtx = getClangASTContext();
   clang::QualType baseType = clangCtx.getCanonicalTagType(base);
   clang::QualType unsignedLongTy = clangCtx.UnsignedLongTy;
@@ -8885,10 +8942,14 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
         unsignedLongTy);
   };
 
-  // __SwiftSubclassShim<Base, Size, Align>
-  SmallVector<clang::TemplateArgument, 3> shimTemplateArgs = {
+  clang::QualType destroyFnPtrType =
+      clangCtx.getPointerType(destroyFn->getType());
+  clang::TemplateArgument destroyArg(destroyFn, destroyFnPtrType);
+
+  // __SwiftSubclassShim<Base, Size, Align, DestroyFields>
+  SmallVector<clang::TemplateArgument, 4> shimTemplateArgs = {
       clang::TemplateArgument(baseType), integralArg(swiftFieldsSize),
-      integralArg(swiftFieldsAlign)};
+      integralArg(swiftFieldsAlign), destroyArg};
 
   // Find or create the clang specialization. Don't import the type into Swift.
   llvm::FoldingSetInsertToken insertPosition;
@@ -8916,6 +8977,48 @@ ClangImporter::instantiateForeignReferenceSubclassShim(
   }
 
   return spec;
+}
+
+clang::FunctionDecl *
+ClangImporter::getForeignReferenceSubclassDestroyFieldsThunk(StringRef name) {
+  auto &clangCtx = getClangASTContext();
+  auto clangTU = clangCtx.getTranslationUnitDecl();
+  auto &ident = clangCtx.Idents.get(name);
+  clang::DeclarationName declName(&ident);
+
+  // If thunk already exists, return it.
+  for (auto found : clangTU->lookup(declName))
+    if (auto fn = dyn_cast<clang::FunctionDecl>(found))
+      return fn;
+
+  // Declare `extern "C" void <name>(void *) noexcept`.
+  // External linkage is required for it to be usable as a template argument.
+  clang::FunctionProtoType::ExtProtoInfo epi;
+  epi.ExceptionSpec.Type = clang::ExceptionSpecificationType::EST_BasicNoexcept;
+  clang::QualType fnTy =
+      clangCtx.getFunctionType(clangCtx.VoidTy, {clangCtx.VoidPtrTy}, epi);
+
+  auto linkageSpec = clang::LinkageSpecDecl::Create(
+      clangCtx, clangTU, clang::SourceLocation(), clang::SourceLocation(),
+      clang::LinkageSpecLanguageIDs::C, /*HasBraces=*/false);
+  linkageSpec->setImplicit();
+  clangTU->addDecl(linkageSpec);
+
+  auto fn = clang::FunctionDecl::Create(
+      clangCtx, linkageSpec, clang::SourceLocation(), clang::SourceLocation(),
+      declName, fnTy, clangCtx.getTrivialTypeSourceInfo(fnTy),
+      clang::SC_Extern);
+  auto param = clang::ParmVarDecl::Create(
+      clangCtx, fn, clang::SourceLocation(), clang::SourceLocation(),
+      /*Id=*/nullptr, clangCtx.VoidPtrTy,
+      clangCtx.getTrivialTypeSourceInfo(clangCtx.VoidPtrTy), clang::SC_None,
+      /*DefArg=*/nullptr);
+  param->setImplicit();
+  fn->setParams({param});
+  fn->setImplicit();
+  linkageSpec->addDecl(fn);
+
+  return fn;
 }
 
 // On Windows and 32-bit platforms we need to force "Int" to actually be
@@ -10386,11 +10489,15 @@ SourceLoc swift::extractNearestSourceLoc(ClangDeclExplicitSafetyDescriptor desc)
   return SourceLoc();
 }
 
+namespace {
+
 /// A safety verdict, with the reason behind it when it is Unsafe.
 struct SafetyResult {
   ExplicitSafety safety;
   std::optional<importer::CxxUnsafetyExplanation> unsafe;
 };
+
+} // end anonymous namespace
 
 /// Whether a pointer or reference to \p pointeeType is unsafe. It is, unless it
 /// points to a function or to a foreign reference type, whose lifetime is
@@ -10768,8 +10875,10 @@ ImportPath::Builder ClangImporter::Implementation::getSwiftModulePath(
   return builder;
 }
 
-std::optional<clang::QualType>
-importer::getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
+/// Returns the pointee type if the given type is a C++ `const`
+/// reference type, `None` otherwise.
+static std::optional<clang::QualType>
+getCxxReferencePointeeTypeOrNone(const clang::Type *type) {
   if (type->isReferenceType())
     return type->getPointeeType();
   return {};
@@ -10928,19 +11037,6 @@ StringRef importer::getCxxOperatorName(clang::OverloadedOperatorKind op) {
   llvm_unreachable("unknown overloaded operator kind");
 }
 
-std::optional<clang::OverloadedOperatorKind>
-importer::getCxxOperatorKind(StringRef name) {
-  if (!name.starts_with("operator"))
-    return std::nullopt;
-  for (unsigned i = clang::OO_None + 1; i < clang::NUM_OVERLOADED_OPERATORS;
-       ++i) {
-    auto op = static_cast<clang::OverloadedOperatorKind>(i);
-    if (name == getCxxOperatorName(op))
-      return op;
-  }
-  return std::nullopt;
-}
-
 Type importer::getCellReferent(Type type, bool &isConst) {
   if (Type object = type->getOptionalObjectType())
     type = object;
@@ -10999,6 +11095,27 @@ Type importer::getCellParameterProjection(Type type,
   return isOptional ? Type(OptionalType::get(pointer)) : pointer;
 }
 
+NominalTypeDecl *importer::getCellSelfRecord(const DeclContext *dc,
+                                             bool &isConst) {
+  const auto *ext = dyn_cast<ExtensionDecl>(dc);
+  if (!ext)
+    return nullptr;
+  const auto *ref = ext->getExtendedNominal();
+  if (!ref || ref != ext->getASTContext().getRefDecl())
+    return nullptr;
+  // `Value` is bound by the extension's generic signature.
+  Type self = ext->getSelfInterfaceType();
+  if (auto signature = ext->getGenericSignature())
+    self = signature.getReducedType(self);
+  Type referent = getCellReferent(self, isConst);
+  if (!referent || referent->isForeignReferenceType())
+    return nullptr;
+  auto *record = referent->getAnyNominal();
+  if (!record || !isa_and_nonnull<clang::CXXRecordDecl>(record->getClangDecl()))
+    return nullptr;
+  return record;
+}
+
 bool importer::isSymbolicCircularBase(const clang::CXXRecordDecl *symbolicClass,
                                       const clang::RecordDecl *base) {
   auto *classTemplate = symbolicClass->getDescribedClassTemplate();
@@ -11025,17 +11142,26 @@ static const std::vector<std::vector<std::pair<StringRef, StringRef>>>
         {{"returned_as_retained_by_default",
           "SWIFT_RETURNED_AS_RETAINED_BY_DEFAULT"},
          {"returned_as_unretained_by_default",
-          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}}};
+          "SWIFT_RETURNED_AS_UNRETAINED_BY_DEFAULT"}},
+        {{"@Sendable", "SWIFT_UNCHECKED_SENDABLE"},
+         {"~Sendable", "'~Sendable'"}}};
 
 static bool isConditionalAttr(StringRef attrName) {
   return attrName == "escapable_if:" || attrName == "copyable_if:";
+}
+
+/// Whether \p attr spells the annotation \p attrName. Conditional annotations
+/// are followed by their parameters.
+static bool matchesSwiftAttr(StringRef attr, StringRef attrName) {
+  return isConditionalAttr(attrName) ? attr.starts_with(attrName)
+                                     : attr == attrName;
 }
 
 StringRef
 importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
   for (const auto &groupOfAttrs : ConflictingSwiftAttrs)
     for (auto [attrName, annotationName] : groupOfAttrs)
-      if (attr->getAttribute().starts_with(attrName))
+      if (matchesSwiftAttr(attr->getAttribute(), attrName))
         return annotationName;
 
   return attr->getAttribute();
@@ -11045,7 +11171,7 @@ importer::getPrettySwiftAttributeName(const clang::SwiftAttrAttr *attr) {
 static bool isInSwiftAttrGroup(const clang::SwiftAttrAttr *attr,
                                unsigned group) {
   return llvm::any_of(ConflictingSwiftAttrs[group], [&](auto attrAndName) {
-    return attr->getAttribute().starts_with(attrAndName.first);
+    return matchesSwiftAttr(attr->getAttribute(), attrAndName.first);
   });
 }
 
@@ -11065,7 +11191,7 @@ void ClangImporter::Implementation::validateSwiftAttributes(
     unsigned count = 0;
     for (auto [attrName, annotationName] : groupOfAttrs) {
       for (auto *swiftAttr : decl->specific_attrs<clang::SwiftAttrAttr>()) {
-        if (swiftAttr->getAttribute().starts_with(attrName)) {
+        if (matchesSwiftAttr(swiftAttr->getAttribute(), attrName)) {
           found[annotationName].push_back(swiftAttr);
           count += 1;
 
